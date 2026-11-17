@@ -1,4 +1,5 @@
 aiohttp>=3.9
+yarl>=1.9
 # Optional: a Laya decision-server client (~/workspace/laya/client.py in the
 # author's stack — any client for POST /choose on a Laya server works). The
 # agent runs without it: verdicts degrade to a flagged default, as documented.

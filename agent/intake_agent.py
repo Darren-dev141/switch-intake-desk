@@ -11,16 +11,21 @@ Protocol: Switch agent protocol (docs.switchagents.ai/switch-rooms/
 internals/agent-protocol.md) — WebSocket events + HTTP operations.
 """
 import asyncio
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import time
 import traceback
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urljoin
 
 import aiohttp
+import yarl
 
 try:
     sys.path.insert(0, os.path.expanduser("~/workspace/laya"))
@@ -119,6 +124,92 @@ async def post_message(session, room_id, body):
 
 URL_RE = re.compile(r"https?://[^\s<>\]\)\"']+")
 
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 5
+
+
+class UnsafeURL(ValueError):
+    """The URL is not a public http(s) target."""
+
+
+def _is_public_ip(ip):
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None and not mapped.is_global:
+        return False
+    return bool(ip.is_global)
+
+
+def _ips_for_host(host, port):
+    try:
+        return [ipaddress.ip_address(host)]
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise UnsafeURL("refusing non-public URL") from exc
+    ips = []
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            ips.append(ipaddress.ip_address(addr))
+        except ValueError as exc:
+            raise UnsafeURL("refusing non-public URL") from exc
+    if not ips:
+        raise UnsafeURL("refusing non-public URL")
+    return ips
+
+
+def validate_public_http_url(url):
+    """Raise UnsafeURL unless every address for this http(s) URL is public."""
+    if isinstance(url, yarl.URL):
+        parsed = url
+    elif isinstance(url, str):
+        try:
+            parsed = yarl.URL(url.strip())
+        except ValueError as exc:
+            raise UnsafeURL("refusing non-public URL") from exc
+    else:
+        raise UnsafeURL("refusing non-public URL")
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        raise UnsafeURL("refusing non-public URL")
+    host = parsed.host.rstrip(".").lower()
+    if not host:
+        raise UnsafeURL("refusing non-public URL")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if any(not _is_public_ip(ip) for ip in _ips_for_host(host, port)):
+        raise UnsafeURL("refusing non-public URL")
+    return parsed
+
+
+@asynccontextmanager
+async def guarded_get(session, url, **kwargs):
+    """GET url. Each redirect hop is validated before the next request."""
+    try:
+        current = yarl.URL(url.strip()) if isinstance(url, str) else yarl.URL(url)
+    except (ValueError, TypeError) as exc:
+        raise UnsafeURL("refusing non-public URL") from exc
+    request_kwargs = dict(kwargs)
+    request_kwargs["allow_redirects"] = False
+    hops = 0
+    while True:
+        current = validate_public_http_url(current)
+        async with session.get(current, **request_kwargs) as resp:
+            if resp.status not in _REDIRECTS:
+                yield resp
+                return
+            location = resp.headers.get("Location")
+        hops += 1
+        if not location or hops > _MAX_REDIRECTS:
+            raise UnsafeURL("redirect refused")
+        location = location.strip()
+        if not location or any(ch.isspace() for ch in location):
+            raise UnsafeURL("redirect refused")
+        try:
+            current = yarl.URL(urljoin(str(current), location))
+        except ValueError as exc:
+            raise UnsafeURL("redirect refused") from exc
+
 
 async def fetch_evidence(url):
     """Return (title, text) evidence for a URL. GitHub repos via the API."""
@@ -128,7 +219,7 @@ async def fetch_evidence(url):
     async with aiohttp.ClientSession(timeout=timeout) as s:
         if m:
             api = f"https://api.github.com/repos/{m.group(1)}/{m.group(2).rstrip('/')}"
-            async with s.get(api, headers={"Accept": "application/vnd.github+json"}, proxy=proxy) as r:
+            async with guarded_get(s, api, headers={"Accept": "application/vnd.github+json"}, proxy=proxy) as r:
                 if r.status == 200:
                     d = await r.json()
                     text = (f"GitHub repo {d.get('full_name')}: {d.get('description')}\n"
@@ -137,16 +228,18 @@ async def fetch_evidence(url):
                             f"created={d.get('created_at')} pushed={d.get('pushed_at')} "
                             f"topics={d.get('topics')}")
                     try:
-                        async with s.get(api + "/readme",
-                                         headers={"Accept": "application/vnd.github.raw"},
-                                         proxy=proxy) as rr:
+                        async with guarded_get(s, api + "/readme",
+                                               headers={"Accept": "application/vnd.github.raw"},
+                                               proxy=proxy) as rr:
                             if rr.status == 200:
                                 readme = await rr.text(errors="replace")
                                 text += "\nREADME excerpt:\n" + readme[:2500]
+                    except UnsafeURL:
+                        raise
                     except Exception:
                         pass
                     return d.get("full_name") or url, text
-        async with s.get(url, headers={"User-Agent": "intake-desk/1.0"}, proxy=proxy) as r:
+        async with guarded_get(s, url, headers={"User-Agent": "intake-desk/1.0"}, proxy=proxy) as r:
             html = await r.text(errors="replace")
         title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
         title = re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else url
@@ -246,7 +339,15 @@ async def handle_url(session, room_id, url, sender_name):
                        f"{sender_name}, reply **GO** to file it in the ledger, or **NO** to discard.")
 
 
-async def handle_go(session, room_id, yes):
+def _sender_is_owner(sender):
+    owner = os.environ.get("INTAKE_OWNER_ID", "").strip()
+    return bool(owner) and isinstance(sender, str) and sender == owner
+
+
+async def handle_go(session, room_id, yes, sender):
+    if not _sender_is_owner(sender):
+        await post_message(session, room_id, "Only the owner can file or discard an intake.")
+        return
     pend = STATE["pending"].pop(room_id, None)
     if not pend:
         await post_message(session, room_id, "Nothing pending in this room.")
@@ -391,19 +492,19 @@ async def dispatch(session, room_id, payload):
         if m:
             await handle_url(session, room_id, m.group(0), sender_name)
         elif low in ("go", "go.", "yes", "file it", "go!"):
-            await handle_go(session, room_id, True)
+            await handle_go(session, room_id, True, sender)
         elif low in ("no", "no.", "discard", "drop it"):
-            await handle_go(session, room_id, False)
+            await handle_go(session, room_id, False, sender)
         else:
             await post_message(session, room_id,
                                "Drop a link and I'll evaluate it and draft the intake. "
                                "When a draft is waiting, reply GO to file it or NO to discard it.")
-    except Exception as e:
-        traceback.print_exc()
+    except Exception:
+        log("dispatch failed:\n" + traceback.format_exc())
         try:
-            await post_message(session, room_id, f"That one failed on my side: {e}")
+            await post_message(session, room_id, "That one failed on my side.")
         except Exception:
-            pass
+            log("dispatch failure notice failed:\n" + traceback.format_exc())
 
 
 if __name__ == "__main__":
